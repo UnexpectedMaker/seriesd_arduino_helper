@@ -23,8 +23,8 @@ void loop()
     umseriesd.setPixelColor(UMSeriesD::colorWheel(color));
     color++;
 
-    // On the FeatherS3D, toggle the LED twice per cycle
-#ifdef ARDUINO_FEATHERS3
+    // On the FeatherS3D and FeatherS31[D], toggle the LED twice per cycle
+#if defined(ARDUINO_FEATHERS3) || defined(ARDUINO_FEATHERS31D)
     if (color % 128 == 0)
     {
         umseriesd.toggleBlueLED();

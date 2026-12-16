@@ -11,10 +11,21 @@ void setup()
 
     // Initialize all board peripherals, call this first
     umseriesd.begin();
+
+#if defined(ARDUINO_FEATHERS31D)
+    // The ESP32-S31 ADC isn't supported in Arduino yet, so the light sensor
+    // would only ever read 0. Say so once instead of printing zeros.
+    Serial.println("Light sensor not available: ESP32-S31 ADC is not supported in Arduino yet");
+#endif
 }
 
 void loop()
 {
+#if defined(ARDUINO_FEATHERS31D)
+    // Nothing to read until ESP32-S31 ADC support is added
+    return;
+#endif
+
     // Light sensor voltage goes up to about 3.3v
     float light = umseriesd.getLightSensorVoltage();
 

@@ -1,8 +1,9 @@
 /*
  * Unexpected Maker Series[D] Arduino Helper Library
- * Release version 1.0.0
+ * Release version 3.0.0
  * Requires ESP32 Arduino Core 3.x - 3.2.1 for EdgeS3[D] support
  * TinyPICO[D] and TinyC6[D] use the TinyPICO and TinyC6 board selections
+ * FeatherS31[D] uses the UM FeatherS31[D] board selection
  */
 
 #ifndef _UMSeriesD_H
@@ -40,6 +41,9 @@
 #define RF_SWITCH 11
 #elif defined(ARDUINO_EDGES3D)
 #define RF_SWITCH 38
+// FXL6408 IO expander, broken out for the user as XIO0 - XIO7
+#define HAS_IO_EXPANDER 1
+#define IOX_USER_FACING 1
 #elif defined(ARDUINO_TINYPICO)
 // TinyPICO[D]
 #define HAS_RGB 1
@@ -59,6 +63,21 @@
 // RF Switch is on FXL6408 IO expander pin XIO0
 #define RF_SWITCH 0
 #define RF_SWITCH_ON_IO_EXPANDER 1
+#elif defined(ARDUINO_FEATHERS31D)
+// FeatherS31[D]
+// usb_serial_jtag_is_connected() reports a host on USB Serial JTAG
+#include <driver/usb_serial_jtag.h>
+// USB is the TinyUSB (USB OTG) device, used to report a host on USB OTG
+#include <USB.h>
+#define ALS_ADC_PIN AMB_LIGHT
+#define HAS_RGB 1
+#define HAS_VBUS_SENSE 1
+#define HAS_USB_SWITCH 1
+#define UM_RGB_DATA RGB_DATA
+#define UM_RGB_PWR RGB_PWR
+#define UM_VBUS_SENSE VBUS_SENSE
+// HIGH = u.FL connector, LOW = onboard antenna
+#define RF_SWITCH ANT_SELECT
 #else
 #error \
     "The board you have selected is not compatible with the UMS3 helper library"
@@ -121,16 +140,23 @@ public:
         rmtInit(UM_RGB_DATA, RMT_TX_MODE, RMT_MEM_NUM_BLOCKS_1, 10000000);
 #endif
 
-#if defined(ARDUINO_FEATHERS3)
+#if defined(ARDUINO_FEATHERS3) || defined(ARDUINO_FEATHERS31D)
         pinMode(LED_BUILTIN, OUTPUT);
 #endif
 
-#if defined(ARDUINO_FEATHERS3)
+#if defined(ARDUINO_FEATHERS3) || defined(ARDUINO_FEATHERS31D)
         analogSetPinAttenuation(ALS_ADC_PIN, ADC_11db);
 #endif
 
 #if defined(HAS_VBUS_SENSE)
         pinMode(UM_VBUS_SENSE, INPUT);
+#endif
+
+#if defined(HAS_USB_SWITCH)
+        // The USB switch pin is shared with the onboard USB switch button, so
+        // it stays a high impedance input (no pull) and never fights the
+        // button. It is only an output while toggleUSBMode() runs.
+        pinMode(USB_SWITCH, INPUT);
 #endif
 
 #if defined(HAS_IO_EXPANDER)
@@ -156,7 +182,7 @@ public:
 
     void setLDO2Power(bool on)
     {
-#if defined(ARDUINO_PROS3) || defined(ARDUINO_FEATHERS3)
+#if defined(ARDUINO_PROS3) || defined(ARDUINO_FEATHERS3) || defined(ARDUINO_FEATHERS31D)
         digitalWrite(LDO2, on);
 #else
         Serial.println("UMSeriesD ERROR: setLDO2Power not available");
@@ -267,7 +293,7 @@ public:
 
     void setBlueLED(bool on)
     {
-#if defined(ARDUINO_FEATHERS3)
+#if defined(ARDUINO_FEATHERS3) || defined(ARDUINO_FEATHERS31D)
         digitalWrite(LED_BUILTIN, on);
 #else
         Serial.println("UMSeriesD ERROR: setBlueLED not available");
@@ -276,7 +302,7 @@ public:
 
     void toggleBlueLED()
     {
-#if defined(ARDUINO_FEATHERS3)
+#if defined(ARDUINO_FEATHERS3) || defined(ARDUINO_FEATHERS31D)
         digitalWrite(LED_BUILTIN, !digitalRead(LED_BUILTIN));
 #else
         Serial.println("UMSeriesD ERROR: toggleBlueLED not available");
@@ -285,7 +311,7 @@ public:
 
     float getLightSensorVoltage()
     {
-#if defined(ARDUINO_FEATHERS3)
+#if defined(ARDUINO_FEATHERS3) || defined(ARDUINO_FEATHERS31D)
         uint32_t millivolts = analogReadMilliVolts(ALS_ADC_PIN);
         return (float)(millivolts);
 #else
@@ -301,12 +327,23 @@ public:
         return ((float)i2c_read(MAX17048_REG::VCELL) * 78.125f / 1000000.f);
     }
 
+    float getBatteryPercentage()
+    {
+        // SOC register: high byte is whole percent, low byte is 1/256 percent
+        return ((float)i2c_read(MAX17048_REG::SOC) / 256.f);
+    }
+
     uint8_t FG_version()
     {
         return (uint8_t)i2c_read(MAX17048_REG::VERSION);
     }
 
     /* FXL6408 8-bit I2C IO expander - uses the TwoWire passed to FG_setup() */
+#if defined(HAS_IO_EXPANDER) && !defined(IOX_USER_FACING)
+    // The expander is only used internally on this board (e.g. the TinyC6[D]
+    // RF switch), so the IOX_ functions aren't part of the user facing API
+private:
+#endif
     bool IOX_begin()
     {
 #if defined(HAS_IO_EXPANDER)
@@ -358,6 +395,9 @@ public:
         return false;
 #endif
     }
+#if defined(HAS_IO_EXPANDER) && !defined(IOX_USER_FACING)
+public:
+#endif
 
     void setAntennaExternal(bool state)
     {
@@ -375,6 +415,84 @@ public:
         return digitalRead(UM_VBUS_SENSE);
 #else
         Serial.println("UMSeriesD ERROR: getVbusPresent not available");
+        return false;
+#endif
+    }
+
+    // Which USB peripheral the USB-C connector is switched to
+    enum class USBMode
+    {
+        NONE,    // No VBUS (5V) present
+        OTG,     // USB OTG (TinyUSB)
+        USJ,     // USB Serial JTAG
+        UNKNOWN  // VBUS present, but no host seen on a USB peripheral that can be read
+    };
+
+    void toggleUSBMode()
+    {
+#if defined(HAS_USB_SWITCH)
+        // Pull the USB switch pin low for 100ms to toggle the latched USB
+        // switch, then release it back to a high impedance input. The level
+        // is set before the pin becomes an output, so it never drives high.
+        digitalWrite(USB_SWITCH, LOW);
+        pinMode(USB_SWITCH, OUTPUT);
+        delay(100);
+        pinMode(USB_SWITCH, INPUT);
+#else
+        Serial.println("UMSeriesD ERROR: toggleUSBMode not available");
+#endif
+    }
+
+    USBMode getUSBMode()
+    {
+#if defined(HAS_USB_SWITCH)
+        if (!digitalRead(UM_VBUS_SENSE))
+        {
+            return USBMode::NONE;
+        }
+        // The IDF checks for the host's 1ms start of frame packets on USB
+        // Serial JTAG every FreeRTOS tick. It only sees them when the switch
+        // routes the connector to USB Serial JTAG and a host is connected.
+        // This works with either USB Mode menu setting.
+        if (usb_serial_jtag_is_connected())
+        {
+            return USBMode::USJ;
+        }
+#if CONFIG_TINYUSB_ENABLED
+        // True once a host has enumerated the TinyUSB device. TinyUSB only
+        // runs when the sketch is built with USB Mode set to USB-OTG (TinyUSB).
+        if (USB)
+        {
+            return USBMode::OTG;
+        }
+#endif
+        // No host seen: either nothing is connected to the active side, or
+        // the connector is on USB OTG and TinyUSB isn't running to report it
+        return USBMode::UNKNOWN;
+#else
+        Serial.println("UMSeriesD ERROR: getUSBMode not available");
+        return USBMode::UNKNOWN;
+#endif
+    }
+
+    bool setUSBMode(USBMode mode)
+    {
+#if defined(HAS_USB_SWITCH)
+        // Only toggle when the current mode is known and different, as the
+        // switch is a toggle and can't be set to a mode directly
+        if (mode != USBMode::OTG && mode != USBMode::USJ)
+        {
+            return false;
+        }
+        USBMode current = getUSBMode();
+        if ((current != USBMode::OTG && current != USBMode::USJ) || current == mode)
+        {
+            return false;
+        }
+        toggleUSBMode();
+        return true;
+#else
+        Serial.println("UMSeriesD ERROR: setUSBMode not available");
         return false;
 #endif
     }
